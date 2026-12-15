@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+
+secrets.py
+*.key
+*-key.pem
+mosquitto/passwd
+mosquitto/*.passwd
+
+# Editor / sistema
+.vscode/
+.github/modernize/
+Thumbs.db
