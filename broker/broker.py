@@ -1,4 +1,5 @@
 import asyncio
+import uuid #se imprta para generar un id unico si no se proporciona uno
 
 TIPOS_MQTT = {
     1:  'CONNECT',
@@ -39,6 +40,8 @@ async def procesar_connect(resto, writer):
     print(f"    Keep Alive: {keep_alive} segundos")
 
     pos = 10  # salta los 10 bytes fijos del Variable Header
+
+    clean_session = bool(resto[7] & 0x02) #esto es para 
     
     # leer longitud del Client ID (2 bytes)
     largo_id = (resto[pos] << 8) | resto[pos + 1]
@@ -46,6 +49,16 @@ async def procesar_connect(resto, writer):
 
     # leer el Client ID
     client_id = resto[pos: pos + largo_id].decode('utf-8')
+
+     # MQTT-3.1.3-6/7/8: ID vacío
+    if client_id == "":
+        if not clean_session:
+            writer.write(bytes([0x20, 0x02, 0x00, 0x02]))   # 0x02 = identificador rechazado
+            await writer.drain()
+            print("    ID vacío con Clean Session = 0 → CONNACK 0x02")
+            return None, None
+        client_id = f"auto-{uuid.uuid4().hex[:12].upper()}"
+        print(f"    ID vacío → asignado '{client_id}'")
 
     print(f"    Client ID: {client_id}")
 
@@ -174,6 +187,7 @@ async def manejar_cliente(reader, writer):
             nombre = TIPOS_MQTT.get(tipo, f'DESCONOCIDO({tipo})')
 
             longitud = await leer_longitud(reader)
+            motivo_desconexion = "paquete_malformado"
             if longitud is None:
                 break
 
@@ -185,6 +199,9 @@ async def manejar_cliente(reader, writer):
 
             if tipo == 1:    # CONNECT
                 client_id, keep_alive = await procesar_connect(resto, writer)
+                if client_id is None:
+                    motivo_desconexion = "id_rechazado"
+                    break
                 timeout_actual = keep_alive * 1.5 if keep_alive > 0 else None
 
             elif tipo == 8:  # SUBSCRIBE
@@ -200,7 +217,7 @@ async def manejar_cliente(reader, writer):
                 print(f"     PINGRESP enviado a '{client_id}'")
 
             elif tipo == 14: # DISCONNECT
-                motivo_desconexion = "desconexión_limpia"
+                motivo_desconexion = "desconexion_limpia"
                 print(f"Cliente '{client_id}' se desconectó limpiamente")
                 break
 
@@ -212,19 +229,28 @@ async def manejar_cliente(reader, writer):
         print(f"[!] Error con '{client_id}' {direccion}: {e}")
 
     finally:
-        mensajes = {
-            "desconexión_limpia": f"'{client_id}' se desconectó limpiamente (DISCONNECT)",
-            "desconocido":  f" '{client_id}' cerró el socket sin avisar (cierre TCP)",
-            "timeout": f"  '{client_id}' no respondió a tiempo — timeout de keep_alive ({timeout_actual}s)",
-            "cierre_tcp": f" '{client_id}' se desconectó por un error",
-            "error": f" '{client_id}' se desconectó por una razón no identificada"
-        }
+        # ¿esta conexión fue desplazada por otra con el mismo Client ID?
+        entrada = clientes.get(client_id) if client_id is not None else None
+        if entrada is not None and entrada['writer'] is not writer:
+            motivo_desconexion = "reemplazado"
 
-        print(f"[-] Desconectado: {direccion} | Motivo: {mensajes.get(motivo_desconexion, 'desconocido')}")
-        if client_id and client_id in clientes:
+        mensajes = {
+            "desconexion_limpia":  f"'{client_id}' envió DISCONNECT",
+            "cierre_tcp":          f"'{client_id}' cerró el socket sin enviar DISCONNECT",
+            "timeout":             f"'{client_id}' superó el Keep Alive ({timeout_actual}s sin actividad)",
+            "reemplazado":         f"'{client_id}' fue desplazado por otra conexión con el mismo Client ID",
+            "violacion_protocolo": f"{direccion} envió un paquete antes de CONNECT",
+            "id_rechazado":        f"{direccion} pidió Clean Session = 0 sin Client ID",
+            "paquete_malformado":  f"'{client_id}' envió un Remaining Length inválido",
+            "error":               f"'{client_id}' provocó una excepción no controlada",
+        }
+        print(f"[-] Desconectado: {direccion} | Motivo: {mensajes.get(motivo_desconexion, motivo_desconexion)}")
+
+        if entrada is not None and entrada['writer'] is writer:
             del clientes[client_id]
             print(f"    '{client_id}' eliminado del diccionario")
-        print(f"[-] Desconectado: {direccion} | Clientes activos: {list(clientes.keys())}")
+
+        print(f"    Clientes activos: {list(clientes.keys())}")
         writer.close()
         await writer.wait_closed()
 
