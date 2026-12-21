@@ -1,5 +1,5 @@
 import asyncio
-import uuid #se imprta para generar un id unico si no se proporciona uno
+import uuid  # se importa para generar un ID único si el cliente no envía uno
 
 TIPOS_MQTT = {
     1:  'CONNECT',
@@ -54,7 +54,7 @@ async def procesar_connect(resto, writer):
 
     pos = 10  # salta los 10 bytes fijos del Variable Header
 
-    clean_session = bool(resto[7] & 0x02) #esto es para 
+    clean_session = bool(resto[7] & 0x02)  # bit 1 de los Connect Flags = Clean Session
     
     # leer longitud del Client ID (2 bytes)
     largo_id = (resto[pos] << 8) | resto[pos + 1]
@@ -207,8 +207,8 @@ async def manejar_cliente(reader, writer):
                 break
 
             longitud = await leer_longitud(reader)
-            motivo_desconexion = "paquete_malformado"
             if longitud is None:
+                motivo_desconexion = "paquete_malformado"
                 break
 
             resto = b''
@@ -254,6 +254,10 @@ async def manejar_cliente(reader, writer):
         if entrada is not None and entrada['writer'] is not writer:
             motivo_desconexion = "reemplazado"
 
+        # sin CONNECT no hay Keep Alive negociado: venció el periodo de gracia
+        if motivo_desconexion == "timeout" and client_id is None:
+            motivo_desconexion = "sin_connect"
+
         mensajes = {
             "desconexion_limpia":  f"'{client_id}' envió DISCONNECT",
             "cierre_tcp":          f"'{client_id}' cerró el socket sin enviar DISCONNECT",
@@ -263,6 +267,8 @@ async def manejar_cliente(reader, writer):
             "id_rechazado":        f"{direccion} pidió Clean Session = 0 sin Client ID",
             "paquete_malformado":  f"'{client_id}' envió un Remaining Length inválido",
             "error":               f"'{client_id}' provocó una excepción no controlada",
+            "sin_connect":         f"{direccion} no envió CONNECT dentro del periodo de gracia ({timeout_actual}s)",
+            "desconocido":         f"'{client_id}': conexión terminada (apagado del broker u otra causa)",
         }
         print(f"[-] Desconectado: {direccion} | Motivo: {mensajes.get(motivo_desconexion, motivo_desconexion)}")
 
