@@ -97,11 +97,12 @@ async def procesar_connect(resto, writer):
 
 
 async def procesar_subscribe(resto, writer, client_id):
-    packet_id_msb = resto[0]
-    packet_id_lsb = resto[1]
+    # ── 1. Variable Header: Packet ID (2 bytes); el SUBACK debe devolver el mismo
+    packet_id = resto[0:2]
     pos = 2
 
-    topics_suscritos = []
+    # ── 2. Payload: lista de (filtro, QoS pedido). Un código de retorno por cada filtro
+    codigos = []
 
     while pos < len(resto):
         largo_topic = (resto[pos] << 8) | resto[pos + 1]
@@ -111,22 +112,26 @@ async def procesar_subscribe(resto, writer, client_id):
         qos = resto[pos]
         pos += 1
 
-        topics_suscritos.append(topic)
-        print(f"    Suscripción: '{topic}' QoS {qos}")
+        # Comodines fuera de alcance → 0x80 (fallo) y no se guarda
+        if '+' in topic or '#' in topic:
+            codigos.append(0x80)
+            print(f"    Suscripción RECHAZADA: '{topic}' (comodines no soportados)")
+            continue
 
-        if client_id and client_id in clientes:
-            if topic not in clientes[client_id]['topics']:
-                clientes[client_id]['topics'].append(topic)
+        # Solo se implementa QoS 0: se concede 0 aunque pidan 1 o 2
+        codigos.append(0x00)
+        if topic not in clientes[client_id]['topics']:
+            clientes[client_id]['topics'].append(topic)
+        print(f"    Suscripción: '{topic}' (QoS pedido {qos}, concedido 0)")
 
-    print(f"    Topics de '{client_id}': {clientes.get(client_id, {}).get('topics', [])}")
+    print(f"    Topics de '{client_id}': {clientes[client_id]['topics']}")
 
-    # enviar SUBACK
-    cuerpo = bytes([packet_id_msb, packet_id_lsb]) + bytes([0x00] * len(topics_suscritos))
+    # ── 3. SUBACK: 0x90 + Remaining Length + Packet ID + códigos
+    cuerpo = packet_id + bytes(codigos)
     suback = bytes([0x90]) + codificar_longitud(len(cuerpo)) + cuerpo
-    suback += bytes([0x00] * len(topics_suscritos))
     writer.write(suback)
     await writer.drain()
-    print(f"     SUBACK enviado a '{client_id}'")
+    print(f"     SUBACK enviado a '{client_id}': {[hex(c) for c in codigos]}")
 
 
 async def procesar_publish(resto, flags):
