@@ -195,6 +195,12 @@ async def manejar_cliente(reader, writer):
             flags = primer_byte[0] & 0x0F
             nombre = TIPOS_MQTT.get(tipo, f'DESCONOCIDO({tipo})')
 
+            # MQTT-3.1.0-1: el primer paquete de la conexión debe ser CONNECT
+            if client_id is None and tipo != 1:
+                motivo_desconexion = "violacion_protocolo"
+                print(f"[!] {direccion} envió {nombre} sin CONNECT previo — se cierra")
+                break
+
             longitud = await leer_longitud(reader)
             motivo_desconexion = "paquete_malformado"
             if longitud is None:
