@@ -11,7 +11,11 @@ MOTIVOS_ANOMALOS = {
     "paquete_malformado",
     "id_rechazado",
     "sin_connect",
-    "error",
+    "error","connect_repetido",
+    "nombre_protocolo_invalido",
+    "nivel_no_soportado",
+    "flags_reservados",
+    "connect_repetido"
 }
 
 TIPOS_MQTT = {
@@ -61,13 +65,35 @@ def codificar_longitud(n):
             return bytes(salida)
 
 async def procesar_connect(resto, writer):
-   
+    # ── 0. Tamaño mínimo: 10 bytes de Variable Header + 2 de longitud del Client ID
+    if len(resto) < 12:
+        return None, "paquete_malformado"
+
+    # ── 1. Nombre del protocolo (bytes 0-5): 00 04 'MQTT'  (MQTT-3.1.2-1)
+    if resto[0:6] != b"\x00\x04MQTT":
+        log.warning("Nombre de protocolo inválido: %r → se cierra sin CONNACK", resto[0:6])
+        return None, "nombre_protocolo_invalido"
+
+    # ── 2. Nivel (byte 6): 4 = MQTT 3.1.1  (MQTT-3.1.2-2)
+    nivel = resto[6]
+    if nivel != 4:
+        writer.write(bytes([0x20, 0x02, 0x00, 0x01]))   # 0x01 = versión no aceptada
+        await writer.drain()
+        log.warning("Nivel de protocolo %d no soportado → CONNACK 0x01", nivel)
+        return None, "nivel_no_soportado"
+
+    # ── 3. Connect Flags (byte 7): bit 0 reservado, debe ser 0  (MQTT-3.1.2-3)
+    connect_flags = resto[7]
+    if connect_flags & 0x01:
+        log.warning("Bit reservado de Connect Flags en 1 → se cierra")
+        return None, "flags_reservados"
+    clean_session = bool(connect_flags & 0x02)  # bit 1 = Clean Session
+
+    # ── 4. Keep Alive (bytes 8-9)
     keep_alive = (resto[8] << 8) | resto[9]
-    log.debug("Keep Alive: %s segundos", keep_alive)
+    log.debug("Keep Alive: %d segundos", keep_alive)
 
-    pos = 10  # salta los 10 bytes fijos del Variable Header
-
-    clean_session = bool(resto[7] & 0x02)  # bit 1 de los Connect Flags = Clean Session
+    pos = 10  # fin del Variable Header
     
     # leer longitud del Client ID (2 bytes)
     largo_id = (resto[pos] << 8) | resto[pos + 1]
@@ -82,7 +108,7 @@ async def procesar_connect(resto, writer):
             writer.write(bytes([0x20, 0x02, 0x00, 0x02]))   # 0x02 = identificador rechazado
             await writer.drain()
             log.warning("ID vacío con Clean Session = 0 → CONNACK 0x02")
-            return None, None
+            return None, "id_rechazado" 
         client_id = f"auto-{uuid.uuid4().hex[:12].upper()}"
         log.info("ID vacío → asignado '%s'", client_id)
 
@@ -213,10 +239,10 @@ async def manejar_cliente(reader, writer):
             flags = primer_byte[0] & 0x0F
             nombre = TIPOS_MQTT.get(tipo, f'DESCONOCIDO({tipo})')
 
-            # MQTT-3.1.0-1: el primer paquete de la conexión debe ser CONNECT
-            if client_id is None and tipo != 1:
-                motivo_desconexion = "violacion_protocolo"
-                log.warning("[!] %s envió %s sin CONNECT previo — se cierra", direccion, nombre)
+            # MQTT-3.1.0-2: un segundo CONNECT en la misma conexión es una violación del protocolo
+            if tipo == 1 and client_id is not None:
+                motivo_desconexion = "connect_repetido"
+                log.warning("'%s' envió un segundo CONNECT — se cierra", client_id)
                 break
 
             longitud = await leer_longitud(reader)
@@ -231,10 +257,11 @@ async def manejar_cliente(reader, writer):
             log.debug("-> Paquete: %s | flags: %s | longitud: %s bytes", nombre, flags, longitud)
 
             if tipo == 1:    # CONNECT
-                client_id, keep_alive = await procesar_connect(resto, writer)
+                client_id, dato = await procesar_connect(resto, writer)
                 if client_id is None:
-                    motivo_desconexion = "id_rechazado"
+                    motivo_desconexion = dato      # el motivo que devolvió procesar_connect
                     break
+                keep_alive = dato
                 timeout_actual = keep_alive * 1.5 if keep_alive > 0 else None
 
             elif tipo == 8:  # SUBSCRIBE
@@ -278,10 +305,14 @@ async def manejar_cliente(reader, writer):
             "reemplazado":         f"'{client_id}' fue desplazado por otra conexión con el mismo Client ID",
             "violacion_protocolo": f"{direccion} envió un paquete antes de CONNECT",
             "id_rechazado":        f"{direccion} pidió Clean Session = 0 sin Client ID",
-            "paquete_malformado":  f"'{client_id}' envió un Remaining Length inválido",
+            "paquete_malformado":  f"'{client_id}' envió un paquete malformado",
             "error":               f"'{client_id}' provocó una excepción no controlada",
             "sin_connect":         f"{direccion} no envió CONNECT dentro del periodo de gracia ({timeout_actual}s)",
             "desconocido":         f"'{client_id}': conexión terminada (apagado del broker u otra causa)",
+            "nombre_protocolo_invalido": f"{direccion} no habla MQTT (nombre de protocolo inválido)",
+            "nivel_no_soportado":        f"{direccion} pidió una versión distinta de MQTT 3.1.1",
+            "flags_reservados":          f"{direccion} envió el bit reservado de Connect Flags en 1",
+            "connect_repetido":          f"'{client_id}' envió un segundo CONNECT en la misma conexión",
         }
         nivel = logging.WARNING if motivo_desconexion in MOTIVOS_ANOMALOS else logging.INFO
         log.log(
