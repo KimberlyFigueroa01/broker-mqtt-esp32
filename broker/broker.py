@@ -19,15 +19,30 @@ MOTIVOS_ANOMALOS = {
 }
 
 TIPOS_MQTT = {
+    0:  'RESERVADO',
     1:  'CONNECT',
     2:  'CONNACK',
     3:  'PUBLISH',
+    4:  'PUBACK',
+    5:  'PUBREC',
+    6:  'PUBREL',
+    7:  'PUBCOMP',
     8:  'SUBSCRIBE',
     9:  'SUBACK',
+    10: 'UNSUBSCRIBE',
+    11: 'UNSUBACK',
     12: 'PINGREQ',
     13: 'PINGRESP',
     14: 'DISCONNECT',
+    15: 'RESERVADO',
 }
+
+# Tipos que un cliente puede enviar y este broker implementa
+TIPOS_SOPORTADOS = {1, 3, 8, 12, 14}
+# Tipos válidos en MQTT 3.1.1 pero fuera del alcance (QoS 1/2 y UNSUBSCRIBE)
+TIPOS_FUERA_DE_ALCANCE = {4, 5, 6, 7, 10}
+# Flags obligatorios del encabezado fijo (MQTT-2.2.2-1). PUBLISH no está: sus flags son variables
+FLAGS_FIJOS = {1: 0x0, 8: 0x2, 12: 0x0, 14: 0x0}
 
 # clave: client_id
 # valor: { 'writer': writer, 'topics': [lista de topics] }
@@ -136,69 +151,100 @@ async def procesar_connect(resto, writer):
 
 
 async def procesar_subscribe(resto, writer, client_id):
-    # ── 1. Variable Header: Packet ID (2 bytes); el SUBACK debe devolver el mismo
+    # ── 1. Packet ID (2 bytes), distinto de 0  (MQTT-2.3.1-1)
+    if len(resto) < 2:
+        return "paquete_malformado"
     packet_id = resto[0:2]
+    if packet_id == b"\x00\x00":
+        log.warning("'%s': SUBSCRIBE con Packet ID 0", client_id)
+        return "paquete_malformado"
+
+    # ── 2. Al menos un filtro  (MQTT-3.8.3-3)
     pos = 2
+    if pos >= len(resto):
+        log.warning("'%s': SUBSCRIBE sin filtros", client_id)
+        return "paquete_malformado"
 
-    # ── 2. Payload: lista de (filtro, QoS pedido). Un código de retorno por cada filtro
+    # ── 3. Leer todos los filtros; se guardan solo si TODO el paquete es válido
     codigos = []
-
+    aceptados = []
     while pos < len(resto):
-        largo_topic = (resto[pos] << 8) | resto[pos + 1]
+        if pos + 2 > len(resto):
+            return "paquete_malformado"                     # longitud truncada
+        largo_topic = int.from_bytes(resto[pos:pos + 2], "big")
         pos += 2
-        topic = resto[pos: pos + largo_topic].decode('utf-8')
+        if largo_topic == 0 or pos + largo_topic + 1 > len(resto):
+            return "paquete_malformado"                     # filtro vacío o truncado
+        topic = resto[pos:pos + largo_topic].decode("utf-8")
         pos += largo_topic
         qos = resto[pos]
         pos += 1
+        if qos > 2:                                         # QoS 3 o bits reservados (MQTT-3.8.3-4)
+            log.warning("'%s': QoS pedido inválido (%d) en '%s'", client_id, qos, topic)
+            return "paquete_malformado"
 
-        # Comodines fuera de alcance → 0x80 (fallo) y no se guarda
-        if '+' in topic or '#' in topic:
+        if '+' in topic or '#' in topic:                    # comodines: fuera de alcance (H4)
             codigos.append(0x80)
-            log.warning("Suscripción RECHAZADA: '%s' (comodines no soportados)", topic)
+            log.warning("'%s': suscripción RECHAZADA '%s' (comodines no soportados)", client_id, topic)
             continue
 
-        # Solo se implementa QoS 0: se concede 0 aunque pidan 1 o 2
-        codigos.append(0x00)
+        codigos.append(0x00)                                # solo se concede QoS 0
+        aceptados.append(topic)
+        log.info("'%s': suscripción '%s' (QoS pedido %d, concedido 0)", client_id, topic, qos)
+
+    # ── 4. Paquete válido: guardar suscripciones
+    for topic in aceptados:
         if topic not in clientes[client_id]['topics']:
             clientes[client_id]['topics'].append(topic)
-        log.info("Suscripción: '%s' (QoS pedido %s, concedido 0)", topic, qos)
-
     log.debug("Topics de '%s': %s", client_id, clientes[client_id]['topics'])
 
-    # ── 3. SUBACK: 0x90 + Remaining Length + Packet ID + códigos
+    # ── 5. SUBACK
     cuerpo = packet_id + bytes(codigos)
-    suback = bytes([0x90]) + codificar_longitud(len(cuerpo)) + cuerpo
-    writer.write(suback)
+    writer.write(bytes([0x90]) + codificar_longitud(len(cuerpo)) + cuerpo)
     await writer.drain()
-    log.debug("SUBACK enviado a '%s': %s", client_id, [hex(c) for c in codigos])
+    log.debug("SUBACK enviado a '%s': %s", client_id, codigos)
+    return None
 
 
 async def procesar_publish(resto, flags):
-    # ── 1. Leer el Variable Header: longitud del tópico (2 bytes) + tópico
-    largo_topic = (resto[0] << 8) | resto[1]
-    topic = resto[2: 2 + largo_topic].decode('utf-8')
+    # ── 1. Flags de PUBLISH: DUP (bit 3), QoS (bits 2-1), RETAIN (bit 0)
+    dup    = bool(flags & 0x08)
+    qos    = (flags >> 1) & 0x03
+    retain = bool(flags & 0x01)
 
-    # ── 2. Ubicar el payload
-    # QoS 0 no lleva Packet ID; QoS 1 y 2 llevan 2 bytes más antes del payload
-    qos = (flags >> 1) & 0x03
-    inicio_payload = 2 + largo_topic
-    if qos > 0:
-        inicio_payload += 2  # saltar el Packet ID
+    if qos == 3:                                   # MQTT-3.3.1-4
+        log.warning("PUBLISH con QoS 3")
+        return "paquete_malformado"
+    if qos == 0 and dup:                           # MQTT-3.3.1-2
+        log.warning("PUBLISH con DUP=1 y QoS 0")
+        return "paquete_malformado"
+    if qos > 0:                                    # fuera de alcance
+        log.warning("PUBLISH con QoS %d no soportado", qos)
+        return "qos_no_soportado"
+    if retain:                                     # fuera de alcance
+        log.warning("PUBLISH con RETAIN=1 no soportado")
+        return "retain_no_soportado"
 
-    payload = resto[inicio_payload:]
+    # ── 2. Nombre del tópico: no vacío, sin comodines, sin truncar
+    if len(resto) < 2:
+        return "paquete_malformado"
+    largo_topic = int.from_bytes(resto[0:2], "big")
+    if largo_topic == 0 or 2 + largo_topic > len(resto):
+        return "paquete_malformado"
+    topic = resto[2:2 + largo_topic].decode("utf-8")
+    if '+' in topic or '#' in topic:               # MQTT-3.3.2-2
+        log.warning("PUBLISH con comodín en el tópico '%s'", topic)
+        return "paquete_malformado"
 
-    log.debug("Topic:   '%s'", topic)
-    log.debug("Payload: %r", payload)
-    log.debug("Clientes activos: %s", list(clientes.keys()))
+    # ── 3. Payload (QoS 0: no hay Packet ID)
+    payload = resto[2 + largo_topic:]
+    log.debug("Topic: '%s' | Payload: %r", topic, payload)
 
-    # ── 3. Construir el PUBLISH una sola vez (es igual para todos los suscriptores)
-    topic_bytes = topic.encode('utf-8')
-    var_header  = len(topic_bytes).to_bytes(2, 'big') + topic_bytes   # longitud (2 bytes) + tópico
-    remaining   = len(var_header) + len(payload)
-    paquete     = bytes([0x30]) + codificar_longitud(remaining) + var_header + payload
-    #             └ PUBLISH, QoS 0, DUP 0, RETAIN 0
+    # ── 4. Construir el PUBLISH una sola vez y reenviar
+    topic_bytes = topic.encode("utf-8")
+    var_header  = len(topic_bytes).to_bytes(2, "big") + topic_bytes
+    paquete     = bytes([0x30]) + codificar_longitud(len(var_header) + len(payload)) + var_header + payload
 
-    # ── 4. Reenviar a cada suscriptor del tópico
     enviado_a = []
     for cid, datos in list(clientes.items()):
         if topic in datos['topics']:
@@ -212,7 +258,8 @@ async def procesar_publish(resto, flags):
     if enviado_a:
         log.debug("Reenviado a: %s", enviado_a)
     else:
-        log.debug("Nadie suscrito a '%s'", topic) 
+        log.debug("Nadie suscrito a '%s'", topic)
+    return None
 
 
 async def manejar_cliente(reader, writer):
@@ -245,6 +292,20 @@ async def manejar_cliente(reader, writer):
                 log.warning("'%s' envió un segundo CONNECT — se cierra", client_id)
                 break
 
+                        # H11: ¿tipo soportado?
+            if tipo not in TIPOS_SOPORTADOS:
+                motivo_desconexion = ("tipo_no_soportado" if tipo in TIPOS_FUERA_DE_ALCANCE
+                                      else "tipo_invalido")
+                log.warning("%s envió %s → se cierra (%s)", direccion, nombre, motivo_desconexion)
+                break
+
+            # H9: flags del encabezado fijo (MQTT-2.2.2-2)
+            if tipo in FLAGS_FIJOS and flags != FLAGS_FIJOS[tipo]:
+                motivo_desconexion = "flags_invalidos"
+                log.warning("%s envió %s con flags %s → se cierra",
+                            direccion, nombre, format(flags, "04b"))
+                break
+
             longitud = await leer_longitud(reader)
             if longitud is None:
                 motivo_desconexion = "paquete_malformado"
@@ -265,10 +326,16 @@ async def manejar_cliente(reader, writer):
                 timeout_actual = keep_alive * 1.5 if keep_alive > 0 else None
 
             elif tipo == 8:  # SUBSCRIBE
-                await procesar_subscribe(resto, writer, client_id)
+                motivo = await procesar_subscribe(resto, writer, client_id)
+                if motivo:
+                    motivo_desconexion = motivo
+                    break
 
             elif tipo == 3:  # PUBLISH
-                await procesar_publish(resto, flags)
+                motivo = await procesar_publish(resto, flags)
+                if motivo:
+                    motivo_desconexion = motivo
+                    break
 
             elif tipo == 12: # PINGREQ
                 # responder PINGRESP para mantener la conexión viva
@@ -280,9 +347,6 @@ async def manejar_cliente(reader, writer):
                 motivo_desconexion = "desconexion_limpia"
                 log.debug("Cliente '%s' se desconectó limpiamente", client_id)
                 break
-
-            else:
-                log.debug("Bytes (hex): %s", resto.hex())
 
     except Exception as e:
         motivo_desconexion = "error"
@@ -313,6 +377,11 @@ async def manejar_cliente(reader, writer):
             "nivel_no_soportado":        f"{direccion} pidió una versión distinta de MQTT 3.1.1",
             "flags_reservados":          f"{direccion} envió el bit reservado de Connect Flags en 1",
             "connect_repetido":          f"'{client_id}' envió un segundo CONNECT en la misma conexión",
+            "flags_invalidos":     f"'{client_id}' envió flags inválidos en el encabezado fijo",
+            "tipo_no_soportado":   f"'{client_id}' envió un tipo de paquete fuera del alcance (QoS 1/2 o UNSUBSCRIBE)",
+            "tipo_invalido":       f"'{client_id}' envió un tipo de paquete que un cliente no puede enviar",
+            "qos_no_soportado":    f"'{client_id}' publicó con QoS 1 o 2 (fuera de alcance)",
+            "retain_no_soportado": f"'{client_id}' publicó con RETAIN=1 (fuera de alcance)",
         }
         nivel = logging.WARNING if motivo_desconexion in MOTIVOS_ANOMALOS else logging.INFO
         log.log(
