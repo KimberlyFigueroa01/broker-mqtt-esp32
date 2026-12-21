@@ -33,6 +33,19 @@ async def leer_longitud(reader):
             return None
     return longitud
 
+def codificar_longitud(n):
+    """Codifica el Remaining Length en 1 a 4 bytes (MQTT 3.1.1, sección 2.2.3)."""
+    if n < 0 or n > 268_435_455:
+        raise ValueError(f"Remaining Length fuera de rango: {n}")
+    salida = bytearray()
+    while True:
+        byte = n % 128
+        n //= 128
+        if n > 0:
+            byte |= 0x80          # quedan más bytes
+        salida.append(byte)
+        if n == 0:
+            return bytes(salida)
 
 async def procesar_connect(resto, writer):
    
@@ -108,8 +121,8 @@ async def procesar_subscribe(resto, writer, client_id):
     print(f"    Topics de '{client_id}': {clientes.get(client_id, {}).get('topics', [])}")
 
     # enviar SUBACK
-    long_suback = 2 + len(topics_suscritos)
-    suback = bytes([0x90, long_suback, packet_id_msb, packet_id_lsb])
+    cuerpo = bytes([packet_id_msb, packet_id_lsb]) + bytes([0x00] * len(topics_suscritos))
+    suback = bytes([0x90]) + codificar_longitud(len(cuerpo)) + cuerpo
     suback += bytes([0x00] * len(topics_suscritos))
     writer.write(suback)
     await writer.drain()
@@ -117,16 +130,16 @@ async def procesar_subscribe(resto, writer, client_id):
 
 
 async def procesar_publish(resto, flags):
-    # extraer el topic
+    # ── 1. Leer el Variable Header: longitud del tópico (2 bytes) + tópico
     largo_topic = (resto[0] << 8) | resto[1]
     topic = resto[2: 2 + largo_topic].decode('utf-8')
 
-    # el payload empieza después del topic
-    # QoS 0 no tiene Packet ID, así que el payload viene directo
+    # ── 2. Ubicar el payload
+    # QoS 0 no lleva Packet ID; QoS 1 y 2 llevan 2 bytes más antes del payload
     qos = (flags >> 1) & 0x03
     inicio_payload = 2 + largo_topic
     if qos > 0:
-        inicio_payload += 2  # saltar los 2 bytes del Packet ID
+        inicio_payload += 2  # saltar el Packet ID
 
     payload = resto[inicio_payload:]
 
@@ -134,23 +147,19 @@ async def procesar_publish(resto, flags):
     print(f"    Payload: '{payload.decode('utf-8', errors='replace')}'")
     print(f"    Clientes activos: {list(clientes.keys())}")
 
-    # buscar suscriptores y reenviar
+    # ── 3. Construir el PUBLISH una sola vez (es igual para todos los suscriptores)
+    topic_bytes = topic.encode('utf-8')
+    var_header  = len(topic_bytes).to_bytes(2, 'big') + topic_bytes   # longitud (2 bytes) + tópico
+    remaining   = len(var_header) + len(payload)
+    paquete     = bytes([0x30]) + codificar_longitud(remaining) + var_header + payload
+    #             └ PUBLISH, QoS 0, DUP 0, RETAIN 0
+
+    # ── 4. Reenviar a cada suscriptor del tópico
     enviado_a = []
     for cid, datos in list(clientes.items()):
         if topic in datos['topics']:
             try:
-                # reconstruir el paquete PUBLISH para reenviar
-                topic_bytes   = topic.encode('utf-8')
-                largo_topic_b = len(topic_bytes)
-
-                # Variable Header: longitud topic (2 bytes) + topic
-                var_header = bytes([largo_topic_b >> 8, largo_topic_b & 0xFF]) + topic_bytes
-
-                # Fixed Header
-                remaining = len(var_header) + len(payload)
-                publish_packet = bytes([0x30, remaining]) + var_header + payload
-
-                datos['writer'].write(publish_packet)
+                datos['writer'].write(paquete)
                 await datos['writer'].drain()
                 enviado_a.append(cid)
             except Exception as e:
@@ -159,7 +168,7 @@ async def procesar_publish(resto, flags):
     if enviado_a:
         print(f"     Reenviado a: {enviado_a}")
     else:
-        print(f"      Nadie suscrito a '{topic}'")
+        print(f"      Nadie suscrito a '{topic}'") 
 
 
 async def manejar_cliente(reader, writer):
@@ -267,4 +276,5 @@ async def main():
     async with servidor:
         await servidor.serve_forever()
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
