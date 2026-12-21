@@ -1,5 +1,18 @@
+import argparse
 import asyncio
+import logging
 import uuid  # se importa para generar un ID único si el cliente no envía uno
+
+log = logging.getLogger("broker")
+
+MOTIVOS_ANOMALOS = {
+    "reemplazado",
+    "violacion_protocolo",
+    "paquete_malformado",
+    "id_rechazado",
+    "sin_connect",
+    "error",
+}
 
 TIPOS_MQTT = {
     1:  'CONNECT',
@@ -50,7 +63,7 @@ def codificar_longitud(n):
 async def procesar_connect(resto, writer):
    
     keep_alive = (resto[8] << 8) | resto[9]
-    print(f"    Keep Alive: {keep_alive} segundos")
+    log.debug("Keep Alive: %s segundos", keep_alive)
 
     pos = 10  # salta los 10 bytes fijos del Variable Header
 
@@ -68,16 +81,16 @@ async def procesar_connect(resto, writer):
         if not clean_session:
             writer.write(bytes([0x20, 0x02, 0x00, 0x02]))   # 0x02 = identificador rechazado
             await writer.drain()
-            print("    ID vacío con Clean Session = 0 → CONNACK 0x02")
+            log.warning("ID vacío con Clean Session = 0 → CONNACK 0x02")
             return None, None
         client_id = f"auto-{uuid.uuid4().hex[:12].upper()}"
-        print(f"    ID vacío → asignado '{client_id}'")
+        log.info("ID vacío → asignado '%s'", client_id)
 
-    print(f"    Client ID: {client_id}")
+    log.debug("Client ID: %s", client_id)
 
     # si ya existía ese client_id, cerrar la conexión anterior
     if client_id in clientes:
-        print(f"    '{client_id}' ya conectado — cerrando sesión anterior")
+        log.warning("'%s' ya conectado — cerrando sesión anterior", client_id)
         try:
             clientes[client_id]['writer'].close()
         except:
@@ -85,13 +98,13 @@ async def procesar_connect(resto, writer):
 
     # guardar nuevo cliente
     clientes[client_id] = {'writer': writer, 'topics': [], 'keep_alive': keep_alive}
-    print(f"    Clientes conectados: {list(clientes.keys())}")
+    log.debug("Clientes conectados: %s", list(clientes.keys()))
 
     # enviar CONNACK
     connack = bytes([0x20, 0x02, 0x00, 0x00])
     writer.write(connack)
     await writer.drain()
-    print(f"CONNACK enviado a '{client_id}'")
+    log.debug("CONNACK enviado a '%s'", client_id)
 
     return client_id, keep_alive
 
@@ -115,23 +128,23 @@ async def procesar_subscribe(resto, writer, client_id):
         # Comodines fuera de alcance → 0x80 (fallo) y no se guarda
         if '+' in topic or '#' in topic:
             codigos.append(0x80)
-            print(f"    Suscripción RECHAZADA: '{topic}' (comodines no soportados)")
+            log.warning("Suscripción RECHAZADA: '%s' (comodines no soportados)", topic)
             continue
 
         # Solo se implementa QoS 0: se concede 0 aunque pidan 1 o 2
         codigos.append(0x00)
         if topic not in clientes[client_id]['topics']:
             clientes[client_id]['topics'].append(topic)
-        print(f"    Suscripción: '{topic}' (QoS pedido {qos}, concedido 0)")
+        log.info("Suscripción: '%s' (QoS pedido %s, concedido 0)", topic, qos)
 
-    print(f"    Topics de '{client_id}': {clientes[client_id]['topics']}")
+    log.debug("Topics de '%s': %s", client_id, clientes[client_id]['topics'])
 
     # ── 3. SUBACK: 0x90 + Remaining Length + Packet ID + códigos
     cuerpo = packet_id + bytes(codigos)
     suback = bytes([0x90]) + codificar_longitud(len(cuerpo)) + cuerpo
     writer.write(suback)
     await writer.drain()
-    print(f"     SUBACK enviado a '{client_id}': {[hex(c) for c in codigos]}")
+    log.debug("SUBACK enviado a '%s': %s", client_id, [hex(c) for c in codigos])
 
 
 async def procesar_publish(resto, flags):
@@ -148,9 +161,9 @@ async def procesar_publish(resto, flags):
 
     payload = resto[inicio_payload:]
 
-    print(f"    Topic:   '{topic}'")
-    print(f"    Payload: '{payload.decode('utf-8', errors='replace')}'")
-    print(f"    Clientes activos: {list(clientes.keys())}")
+    log.debug("Topic:   '%s'", topic)
+    log.debug("Payload: %r", payload)
+    log.debug("Clientes activos: %s", list(clientes.keys()))
 
     # ── 3. Construir el PUBLISH una sola vez (es igual para todos los suscriptores)
     topic_bytes = topic.encode('utf-8')
@@ -168,17 +181,17 @@ async def procesar_publish(resto, flags):
                 await datos['writer'].drain()
                 enviado_a.append(cid)
             except Exception as e:
-                print(f"  Error reenviando a '{cid}': {e}")
+                log.warning("Error reenviando a '%s': %s", cid, e)
 
     if enviado_a:
-        print(f"     Reenviado a: {enviado_a}")
+        log.debug("Reenviado a: %s", enviado_a)
     else:
-        print(f"      Nadie suscrito a '{topic}'") 
+        log.debug("Nadie suscrito a '%s'", topic) 
 
 
 async def manejar_cliente(reader, writer):
     direccion = writer.get_extra_info('peername')
-    print(f"\n[+] Cliente conectado desde {direccion}")
+    log.info("[+] Cliente conectado desde %s", direccion)
 
     client_id = None
     timeout_actual = 30 #tiempo de gracia antes de que llegue el primer CONNECT
@@ -203,7 +216,7 @@ async def manejar_cliente(reader, writer):
             # MQTT-3.1.0-1: el primer paquete de la conexión debe ser CONNECT
             if client_id is None and tipo != 1:
                 motivo_desconexion = "violacion_protocolo"
-                print(f"[!] {direccion} envió {nombre} sin CONNECT previo — se cierra")
+                log.warning("[!] %s envió %s sin CONNECT previo — se cierra", direccion, nombre)
                 break
 
             longitud = await leer_longitud(reader)
@@ -215,7 +228,7 @@ async def manejar_cliente(reader, writer):
             if longitud > 0:
                 resto = await reader.readexactly(longitud)
 
-            print(f" -> Paquete: {nombre} | flags: {flags} | longitud: {longitud} bytes")
+            log.debug("-> Paquete: %s | flags: %s | longitud: %s bytes", nombre, flags, longitud)
 
             if tipo == 1:    # CONNECT
                 client_id, keep_alive = await procesar_connect(resto, writer)
@@ -234,19 +247,19 @@ async def manejar_cliente(reader, writer):
                 # responder PINGRESP para mantener la conexión viva
                 writer.write(bytes([0xD0, 0x00]))
                 await writer.drain()
-                print(f"     PINGRESP enviado a '{client_id}'")
+                log.debug("PINGRESP enviado a '%s'", client_id)
 
             elif tipo == 14: # DISCONNECT
                 motivo_desconexion = "desconexion_limpia"
-                print(f"Cliente '{client_id}' se desconectó limpiamente")
+                log.debug("Cliente '%s' se desconectó limpiamente", client_id)
                 break
 
             else:
-                print(f"Bytes (hex): {resto.hex()}")
+                log.debug("Bytes (hex): %s", resto.hex())
 
     except Exception as e:
         motivo_desconexion = "error"
-        print(f"[!] Error con '{client_id}' {direccion}: {e}")
+        log.error("[!] Error con '%s' %s: %s", client_id, direccion, e)
 
     finally:
         # ¿esta conexión fue desplazada por otra con el mismo Client ID?
@@ -270,28 +283,44 @@ async def manejar_cliente(reader, writer):
             "sin_connect":         f"{direccion} no envió CONNECT dentro del periodo de gracia ({timeout_actual}s)",
             "desconocido":         f"'{client_id}': conexión terminada (apagado del broker u otra causa)",
         }
-        print(f"[-] Desconectado: {direccion} | Motivo: {mensajes.get(motivo_desconexion, motivo_desconexion)}")
+        nivel = logging.WARNING if motivo_desconexion in MOTIVOS_ANOMALOS else logging.INFO
+        log.log(
+            nivel,
+            "[-] Desconectado: %s | Motivo: %s",
+            direccion,
+            mensajes.get(motivo_desconexion, motivo_desconexion),
+        )
 
         if entrada is not None and entrada['writer'] is writer:
             del clientes[client_id]
-            print(f"    '{client_id}' eliminado del diccionario")
+            log.debug("'%s' eliminado del diccionario", client_id)
 
-        print(f"    Clientes activos: {list(clientes.keys())}")
+        log.debug("Clientes activos: %s", list(clientes.keys()))
         writer.close()
         await writer.wait_closed()
 
 # ─────────────────────────────────────────────
-async def main():
+async def main(host, port):
     servidor = await asyncio.start_server(
         manejar_cliente,
-        '192.168.40.16',
-        1883
+        host,
+        port
     )
     direccion = servidor.sockets[0].getsockname()
-    print(f"[*] Broker iniciado en {direccion}")
-    print(f"[*] Esperando conexiones...")
+    log.info("[*] Broker iniciado en %s", direccion)
+    log.debug("[*] Esperando conexiones...")
     async with servidor:
         await servidor.serve_forever()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=1883)
+    parser.add_argument("--log", choices=["DEBUG", "INFO", "WARNING"], default="INFO")
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=args.log,
+        format="%(asctime)s.%(msecs)03d %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    asyncio.run(main(args.host, args.port))
