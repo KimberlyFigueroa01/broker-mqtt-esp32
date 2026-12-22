@@ -48,6 +48,67 @@ async def main():
     revisar("Remaining Length de 5 bytes",   await motivo_de(b"\xc0\xff\xff\xff\xff\x01") == "paquete_malformado")
     revisar("Cuerpo cortado a la mitad",     await motivo_de(b"\x30\x0a\x00\x06pru") == "incompleto")
 
+    parte2()
     print(f"\n{sum(resultados)} de {len(resultados)} pruebas OK")
+
+# ── Parte 2 · Lectura del cuerpo ──────────────────────────────────
+def error_de(funcion, *args):
+    try:
+        funcion(*args)
+        return None, None
+    except P.ErrorProtocolo as e:
+        return e.motivo, e.respuesta
+
+def cadena(texto):
+    b = texto.encode("utf-8") if isinstance(texto, str) else texto
+    return len(b).to_bytes(2, "big") + b
+
+def connect(cid="esp32", nivel=4, flags=0x02, nombre=b"MQTT", ka=60):
+    return cadena(nombre) + bytes([nivel, flags]) + ka.to_bytes(2, "big") + cadena(cid)
+
+def subscribe(pid=b"\x00\x01", filtros=(("prueba", 0),)):
+    return pid + b"".join(cadena(f) + bytes([q]) for f, q in filtros)
+
+def publish(topic="sala1/dht11", payload=b"25.3"):
+    return cadena(topic) + payload
+
+def parte2():
+    # CONNECT
+    revisar("CONNECT válido", P.parsear_connect(connect()) == P.Connect("esp32", True, 60))
+    revisar("CONNECT ID vacío + Clean Session 1 → ''", P.parsear_connect(connect(cid="")).client_id == "")
+    revisar("CONNECT ID vacío + Clean Session 0 → CONNACK 0x02",
+            error_de(P.parsear_connect, connect(cid="", flags=0x00)) == ("id_rechazado", b"\x20\x02\x00\x02"))
+    revisar("CONNECT nivel 5 → CONNACK 0x01",
+            error_de(P.parsear_connect, connect(nivel=5)) == ("nivel_no_soportado", b"\x20\x02\x00\x01"))
+    revisar("CONNECT 'MQIsdp'", error_de(P.parsear_connect, connect(nombre=b"MQIsdp", nivel=3))[0] == "nombre_protocolo_invalido")
+    revisar("CONNECT bit reservado", error_de(P.parsear_connect, connect(flags=0x03))[0] == "flags_reservados")
+    revisar("CONNECT truncado", error_de(P.parsear_connect, b"\x00\x04MQT")[0] == "paquete_malformado")
+    revisar("CONNECT Client ID cortado", error_de(P.parsear_connect, connect()[:-2])[0] == "paquete_malformado")
+    revisar("CONNECT Client ID no UTF-8", error_de(P.parsear_connect, connect(cid=b"\xff\xfe"))[0] == "paquete_malformado")
+
+    # SUBSCRIBE
+    s = P.parsear_subscribe(subscribe(filtros=(("prueba", 0), ("sala1/#", 1))))
+    revisar("SUBSCRIBE con 2 filtros (el comodín pasa)", s == P.Subscribe(b"\x00\x01", (("prueba", 0), ("sala1/#", 1))))
+    for nombre, cuerpo in [
+        ("SUBSCRIBE Packet ID 0",     subscribe(pid=b"\x00\x00")),
+        ("SUBSCRIBE sin filtros",     subscribe(filtros=())),
+        ("SUBSCRIBE filtro vacío",    subscribe(filtros=(("", 0),))),
+        ("SUBSCRIBE QoS pedido 3",    subscribe(filtros=(("prueba", 3),))),
+        ("SUBSCRIBE sin byte de QoS", subscribe()[:-1]),
+    ]:
+        revisar(nombre, error_de(P.parsear_subscribe, cuerpo)[0] == "paquete_malformado")
+
+    # PUBLISH
+    revisar("PUBLISH válido", P.parsear_publish(publish(), 0) == P.Publish("sala1/dht11", b"25.3"))
+    revisar("PUBLISH con payload vacío", P.parsear_publish(publish(payload=b""), 0).payload == b"")
+    for nombre, cuerpo, flags, motivo in [
+        ("PUBLISH QoS 3",           publish(),                0b0110, "paquete_malformado"),
+        ("PUBLISH DUP=1 con QoS 0", publish(),                0b1000, "paquete_malformado"),
+        ("PUBLISH tópico con '+'",  publish(topic="sala1/+"), 0,      "paquete_malformado"),
+        ("PUBLISH tópico vacío",    publish(topic=""),        0,      "paquete_malformado"),
+        ("PUBLISH QoS 1",           publish(),                0b0010, "qos_no_soportado"),
+        ("PUBLISH RETAIN=1",        publish(),                0b0001, "retain_no_soportado"),
+    ]:
+        revisar(nombre, error_de(P.parsear_publish, cuerpo, flags)[0] == motivo)
 
 asyncio.run(main())

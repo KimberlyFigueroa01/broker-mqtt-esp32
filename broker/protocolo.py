@@ -147,3 +147,127 @@ async def leer_paquete(reader, conectado, timeout):
     longitud = await leer_longitud(reader)
     cuerpo = await reader.readexactly(longitud) if longitud else b""
     return Paquete(tipo, flags, cuerpo)
+
+# ══ Parte 2 · Lectura del cuerpo de CONNECT, SUBSCRIBE y PUBLISH ══════
+
+@dataclass(frozen=True)
+class Connect:
+    client_id: str
+    clean_session: bool
+    keep_alive: int
+
+
+@dataclass(frozen=True)
+class Subscribe:
+    packet_id: bytes
+    filtros: tuple          # ((filtro, qos_pedido), ...)
+
+
+@dataclass(frozen=True)
+class Publish:
+    topic: str
+    payload: bytes
+
+def _leer_cadena(cuerpo, pos):
+    """Cadena MQTT (2 bytes de longitud + texto UTF-8) que empieza en `pos`.
+
+    Devuelve (texto, posición donde termina).
+    """
+    if pos + 2 > len(cuerpo):
+        raise ErrorProtocolo("paquete_malformado", "falta la longitud de una cadena")
+    largo = int.from_bytes(cuerpo[pos:pos + 2], "big")
+    inicio = pos + 2
+    fin = inicio + largo
+    if fin > len(cuerpo):
+        raise ErrorProtocolo("paquete_malformado", "cadena cortada")
+    try:
+        texto = cuerpo[inicio:fin].decode("utf-8")
+    except UnicodeDecodeError:
+        raise ErrorProtocolo("paquete_malformado", "cadena que no es UTF-8 válido")
+    return texto, fin
+
+def parsear_connect(cuerpo):
+    """Cuerpo de CONNECT → Connect.  (H6 y H8)"""
+    if len(cuerpo) < 12:
+        raise ErrorProtocolo("paquete_malformado", "CONNECT de menos de 12 bytes")
+
+    if cuerpo[0:6] != PROTOCOLO_MQTT:                       # MQTT-3.1.2-1
+        raise ErrorProtocolo("nombre_protocolo_invalido", repr(cuerpo[0:6]))
+
+    nivel = cuerpo[6]
+    if nivel != NIVEL_MQTT_311:                              # MQTT-3.1.2-2
+        raise ErrorProtocolo("nivel_no_soportado", f"nivel {nivel}",
+                             respuesta=Paquetes.connack(CONNACK_VERSION_NO_ACEPTADA))
+
+    flags = cuerpo[7]
+    if flags & 0x01:                                         # MQTT-3.1.2-3
+        raise ErrorProtocolo("flags_reservados")
+    clean_session = bool(flags & 0x02)
+
+    keep_alive = int.from_bytes(cuerpo[8:10], "big")
+
+    client_id, _ = _leer_cadena(cuerpo, 10)
+    if client_id == "" and not clean_session:                # MQTT-3.1.3-8
+        raise ErrorProtocolo("id_rechazado",
+                             respuesta=Paquetes.connack(CONNACK_ID_RECHAZADO))
+
+    return Connect(client_id, clean_session, keep_alive)
+
+def parsear_subscribe(cuerpo):
+    """Cuerpo de SUBSCRIBE → Subscribe.  (H9)"""
+    if len(cuerpo) < 2:
+        raise ErrorProtocolo("paquete_malformado", "SUBSCRIBE sin Packet ID")
+    packet_id = cuerpo[0:2]
+    if packet_id == b"\x00\x00":                             # MQTT-2.3.1-1
+        raise ErrorProtocolo("paquete_malformado", "SUBSCRIBE con Packet ID 0")
+
+    filtros = []
+    pos = 2
+    while pos < len(cuerpo):
+        filtro, pos = _leer_cadena(cuerpo, pos)
+        if filtro == "":                                     # MQTT-4.7.3-1
+            raise ErrorProtocolo("paquete_malformado", "filtro vacío")
+        if pos >= len(cuerpo):
+            raise ErrorProtocolo("paquete_malformado", f"falta el QoS de '{filtro}'")
+        qos = cuerpo[pos]
+        pos += 1
+        if qos > 2:                                          # MQTT-3.8.3-4
+            raise ErrorProtocolo("paquete_malformado", f"QoS pedido {qos} en '{filtro}'")
+        filtros.append((filtro, qos))
+
+    if not filtros:                                          # MQTT-3.8.3-3
+        raise ErrorProtocolo("paquete_malformado", "SUBSCRIBE sin filtros")
+
+    return Subscribe(packet_id, tuple(filtros))
+
+def parsear_publish(cuerpo, flags):
+    """Cuerpo de PUBLISH (y sus flags) → Publish.  (H10)"""
+    dup    = bool(flags & 0b1000)
+    qos    = (flags >> 1) & 0b11
+    retain = bool(flags & 0b0001)
+
+    if qos == 3:                                             # MQTT-3.3.1-4
+        raise ErrorProtocolo("paquete_malformado", "PUBLISH con QoS 3")
+    if qos == 0 and dup:                                     # MQTT-3.3.1-2
+        raise ErrorProtocolo("paquete_malformado", "PUBLISH con DUP=1 y QoS 0")
+    if qos > 0:
+        raise ErrorProtocolo("qos_no_soportado", f"QoS {qos}")
+    if retain:
+        raise ErrorProtocolo("retain_no_soportado")
+
+    topic, pos = _leer_cadena(cuerpo, 0)
+    if topic == "":                                          # MQTT-4.7.3-1
+        raise ErrorProtocolo("paquete_malformado", "tópico vacío")
+    if "+" in topic or "#" in topic:                         # MQTT-3.3.2-2
+        raise ErrorProtocolo("paquete_malformado", f"comodín en el tópico '{topic}'")
+
+    return Publish(topic, cuerpo[pos:])
+
+# ══ Parte 3 · Construcción de paquetes (se completa en la parte 3) ════
+
+class Paquetes:
+    """Paquetes que envía el broker."""
+
+    @staticmethod
+    def connack(codigo):
+        return bytes([CONNACK << 4, 0x02, 0x00, codigo])
