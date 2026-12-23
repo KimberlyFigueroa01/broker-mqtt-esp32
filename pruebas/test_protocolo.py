@@ -25,32 +25,6 @@ async def motivo_de(datos, conectado=True):
     except asyncio.IncompleteReadError:
         return "incompleto"
 
-async def main():
-    # Remaining Length, ida y vuelta
-    for n in (0, 127, 128, 200, 16_383, 16_384, 268_435_455):
-        r = asyncio.StreamReader(); r.feed_data(P.codificar_longitud(n)); r.feed_eof()
-        revisar(f"longitud {n} ida y vuelta", await P.leer_longitud(r) == n)
-
-    # Paquetes válidos
-    p = await leer(b"\xc0\x00")
-    revisar("PINGREQ → Paquete(12, 0, b'')", p == P.Paquete(12, 0, b"") and p.nombre == "PINGREQ")
-    revisar("Cliente cerró → None", await leer(b"") is None)
-
-    # Las 4 reglas del encabezado
-    revisar("H3  PUBLISH antes de CONNECT",  await motivo_de(b"\x30\x00", conectado=False) == "violacion_protocolo")
-    revisar("H7  CONNECT repetido",          await motivo_de(b"\x10\x00") == "connect_repetido")
-    revisar("H11 UNSUBSCRIBE",               await motivo_de(b"\xa2\x00") == "tipo_no_soportado")
-    revisar("H11 CONNACK desde cliente",     await motivo_de(b"\x20\x00") == "tipo_invalido")
-    revisar("H9  SUBSCRIBE con flags 0000",  await motivo_de(b"\x80\x00") == "flags_invalidos")
-    revisar("H9  PINGREQ con flags 0001",    await motivo_de(b"\xc1\x00") == "flags_invalidos")
-
-    # Longitud y cuerpo
-    revisar("Remaining Length de 5 bytes",   await motivo_de(b"\xc0\xff\xff\xff\xff\x01") == "paquete_malformado")
-    revisar("Cuerpo cortado a la mitad",     await motivo_de(b"\x30\x0a\x00\x06pru") == "incompleto")
-
-    parte2()
-    print(f"\n{sum(resultados)} de {len(resultados)} pruebas OK")
-
 # ── Parte 2 · Lectura del cuerpo ──────────────────────────────────
 def error_de(funcion, *args):
     try:
@@ -110,5 +84,49 @@ def parte2():
         ("PUBLISH RETAIN=1",        publish(),                0b0001, "retain_no_soportado"),
     ]:
         revisar(nombre, error_de(P.parsear_publish, cuerpo, flags)[0] == motivo)
+
+# ── Parte 3 · Construcción de paquetes ────────────────────────────
+async def parte3():
+    revisar("PINGRESP = d000", P.Paquetes.pingresp().hex() == "d000")
+    revisar("CONNACK aceptado = 20020000", P.Paquetes.connack(P.CONNACK_ACEPTADO).hex() == "20020000")
+    revisar("SUBACK [0x00, 0x80] = 900400010080",
+            P.Paquetes.suback(b"\x00\x01", [P.SUBACK_QOS0, P.SUBACK_FALLO]).hex() == "900400010080")
+    revisar("PUBLISH 'prueba'/'hi' = 300a00067072756562616869",
+            P.Paquetes.publish("prueba", b"hi").hex() == "300a00067072756562616869")
+
+    # Ida y vuelta: lo que construye el broker, ¿lo entiende su propio lector?
+    for n in (0, 100, 200, 20_000):
+        datos = P.Paquetes.publish("sala1/dht11", b"x" * n)
+        r = asyncio.StreamReader(); r.feed_data(datos); r.feed_eof()
+        paquete = await P.leer_paquete(r, conectado=True, timeout=1)
+        pub = P.parsear_publish(paquete.cuerpo, paquete.flags)
+        revisar(f"PUBLISH ida y vuelta con {n} bytes", pub == P.Publish("sala1/dht11", b"x" * n))
+
+async def main():
+    # Remaining Length, ida y vuelta
+    for n in (0, 127, 128, 200, 16_383, 16_384, 268_435_455):
+        r = asyncio.StreamReader(); r.feed_data(P.codificar_longitud(n)); r.feed_eof()
+        revisar(f"longitud {n} ida y vuelta", await P.leer_longitud(r) == n)
+
+    # Paquetes válidos
+    p = await leer(b"\xc0\x00")
+    revisar("PINGREQ → Paquete(12, 0, b'')", p == P.Paquete(12, 0, b"") and p.nombre == "PINGREQ")
+    revisar("Cliente cerró → None", await leer(b"") is None)
+
+    # Las 4 reglas del encabezado
+    revisar("H3  PUBLISH antes de CONNECT",  await motivo_de(b"\x30\x00", conectado=False) == "violacion_protocolo")
+    revisar("H7  CONNECT repetido",          await motivo_de(b"\x10\x00") == "connect_repetido")
+    revisar("H11 UNSUBSCRIBE",               await motivo_de(b"\xa2\x00") == "tipo_no_soportado")
+    revisar("H11 CONNACK desde cliente",     await motivo_de(b"\x20\x00") == "tipo_invalido")
+    revisar("H9  SUBSCRIBE con flags 0000",  await motivo_de(b"\x80\x00") == "flags_invalidos")
+    revisar("H9  PINGREQ con flags 0001",    await motivo_de(b"\xc1\x00") == "flags_invalidos")
+
+    # Longitud y cuerpo
+    revisar("Remaining Length de 5 bytes",   await motivo_de(b"\xc0\xff\xff\xff\xff\x01") == "paquete_malformado")
+    revisar("Cuerpo cortado a la mitad",     await motivo_de(b"\x30\x0a\x00\x06pru") == "incompleto")
+
+    parte2()
+    await parte3()
+    print(f"\n{sum(resultados)} de {len(resultados)} pruebas OK")
 
 asyncio.run(main())

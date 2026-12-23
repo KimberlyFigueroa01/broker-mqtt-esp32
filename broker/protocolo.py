@@ -266,8 +266,27 @@ def parsear_publish(cuerpo, flags):
 # ══ Parte 3 · Construcción de paquetes (se completa en la parte 3) ════
 
 class Paquetes:
-    """Paquetes que envía el broker."""
+    """Paquetes que envía el broker. Cada método devuelve los bytes listos para escribir."""
 
     @staticmethod
     def connack(codigo):
+        """CONNACK: 20 02 00 <código>."""
         return bytes([CONNACK << 4, 0x02, 0x00, codigo])
+
+    @staticmethod
+    def pingresp():
+        """PINGRESP: d0 00 (sin cuerpo)."""
+        return bytes([PINGRESP << 4, 0x00])
+
+    @staticmethod
+    def suback(packet_id, codigos):
+        """SUBACK: 90 <RL> <Packet ID> <un código por filtro>."""
+        cuerpo = packet_id + bytes(codigos)
+        return bytes([SUBACK << 4]) + codificar_longitud(len(cuerpo)) + cuerpo
+
+    @staticmethod
+    def publish(topic, payload):
+        """PUBLISH QoS 0, sin DUP ni RETAIN: 30 <RL> <tópico> <payload>."""
+        topic_bytes = topic.encode("utf-8")
+        cuerpo = len(topic_bytes).to_bytes(2, "big") + topic_bytes + payload
+        return bytes([PUBLISH << 4]) + codificar_longitud(len(cuerpo)) + cuerpo
