@@ -17,11 +17,17 @@ usados |= {"tipo_no_soportado", "tipo_invalido"}     # en protocolo.py se eligen
 faltan = usados - M.MOTIVOS.keys()
 revisar(f"Los {len(usados)} motivos de protocolo.py están en el catálogo", not faltan, f"faltan: {faltan}" if faltan else "")
 
-# 2. Mismos motivos anómalos que el broker actual (broker.py)
-from broker import broker as viejo
+# 2. Mismos motivos anómalos que tenía broker.py (v0.1-monolito), copiados aquí
+#    para que la refactorización no cambie qué se registra como WARNING
+ANOMALOS_V01 = {
+    "reemplazado", "violacion_protocolo", "paquete_malformado", "paquete_incompleto",
+    "id_rechazado", "sin_connect", "error", "nombre_protocolo_invalido",
+    "nivel_no_soportado", "flags_reservados", "connect_repetido", "flags_invalidos",
+    "tipo_no_soportado", "tipo_invalido", "qos_no_soportado", "retain_no_soportado",
+}
 nuevos = {k for k, m in M.MOTIVOS.items() if m.anomalo}
-revisar("Anómalos = MOTIVOS_ANOMALOS de broker.py", nuevos == viejo.MOTIVOS_ANOMALOS,
-        f"diferencia: {nuevos ^ viejo.MOTIVOS_ANOMALOS}" if nuevos != viejo.MOTIVOS_ANOMALOS else "")
+revisar("Anómalos = los de v0.1-monolito", nuevos == ANOMALOS_V01,
+        f"diferencia: {nuevos ^ ANOMALOS_V01}" if nuevos != ANOMALOS_V01 else "")
 
 # 3. Textos
 revisar("describir con cliente",

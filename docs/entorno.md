@@ -14,6 +14,6 @@
 - Servicio de Mosquitto: inicio Manual; se lanza con `-c mosquitto/<config>.conf`
 
 ## Regla de medición
-- Broker propio: `python broker/broker.py --host 0.0.0.0 --port 1883 --log WARNING`
+- Broker propio: `python -m broker --host 0.0.0.0 --port 1883 --log WARNING` (desde la raíz del repositorio; v0.2-clases)
 - Mosquitto: `mosquitto -c mosquitto/<config>.conf` (sin `-v`)
 - Motivo: los logs por paquete se ejecutan en el mismo hilo que atiende los paquetes y suman latencia (ver pruebas/medir_logs.py).

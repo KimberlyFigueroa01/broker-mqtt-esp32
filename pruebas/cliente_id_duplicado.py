@@ -1,6 +1,8 @@
 import socket
+import sys
 
-BROKER = ("192.168.40.16", 1883)
+HOST = sys.argv[1] if len(sys.argv) > 1 else "192.168.40.16"
+BROKER = (HOST, 1883)
 CLIENT_ID = b"cliente1"
 TOPIC = b"prueba"
 
