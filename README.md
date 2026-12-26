@@ -1,86 +1,96 @@
-# Broker
+# Broker MQTT 3.1.1 (subconjunto) — versión sin seguridad
 
-Se realiza un broker propio para un sistema MQTT
+Broker MQTT escrito desde cero en Python (`asyncio`, sin dependencias externas),
+desarrollado para el semillero de investigación de la UPTC Seccional Sogamoso.
 
-## Explicación del Código
+Esta es la **versión base, sin seguridad** (sin TLS, sin autenticación, sin ACL).
+Sirve como línea base para demostrar ataques y medir el costo de los mecanismos de
+seguridad en dispositivos ESP32, comparándolo con Mosquitto.
 
-El código implementa un broker MQTT básico utilizando la biblioteca `asyncio` de Python. Este broker no es una implementación completa del protocolo MQTT, sino una versión simplificada que permite conectar clientes y leer paquetes MQTT para fines de demostración y aprendizaje.
+## Qué implementa
 
-### Componentes Principales:
+| Paquete | Comportamiento |
+|---|---|
+| CONNECT / CONNACK | Valida nombre `MQTT`, nivel 4 y bit reservado; Client ID vacío → ID automático `auto-…` |
+| SUBSCRIBE / SUBACK | Concede QoS 0; filtros con comodines (`+`, `#`) → `0x80` |
+| PUBLISH (QoS 0) | Reenvío a los suscriptores del tópico exacto |
+| PINGREQ / PINGRESP | — |
+| DISCONNECT | Cierre limpio |
+| Keep Alive | Cierre a 1,5 × Keep Alive; 30 s de gracia para recibir el CONNECT |
 
-1. **Diccionario de Tipos MQTT (`TIPOS_MQTT`)**:
-   - Contiene los códigos numéricos de los tipos de paquetes MQTT estándar (CONNECT, PUBLISH, SUBSCRIBE, etc.) y sus nombres correspondientes para mostrar en consola.
+Todo paquete que viole MQTT 3.1.1 o esté fuera del alcance cierra la conexión y
+deja registrado el motivo. El detalle está en [`docs/alcance.md`](docs/alcance.md).
 
-2. **Diccionario de Clientes (`clientes`)**:
-   - Un diccionario vacío inicialmente destinado a almacenar información sobre los clientes conectados. En esta implementación básica, no se utiliza para gestionar suscripciones o publicaciones.
+## Requisitos
 
-3. **Función `leer_longitud(reader)`**:
-   - Lee la longitud variable del paquete MQTT según el protocolo. El protocolo MQTT utiliza una codificación variable donde cada byte tiene 7 bits de datos y 1 bit de continuación.
-   - Calcula la longitud total del paquete leyendo bytes hasta que el bit de continuación sea 0.
-   - Retorna `None` si hay un error o si el paquete es inválido.
+- Python 3.14 (ver versiones exactas en [`docs/entorno.md`](docs/entorno.md))
+- Ninguna biblioteca externa
 
-4. **Función `manejar_cliente(reader, writer)`**:
-   - Maneja cada conexión de cliente de forma asíncrona.
-   - Lee el primer byte del paquete para determinar el tipo de paquete y los flags.
-   - Lee la longitud del paquete usando `leer_longitud`.
-   - Lee el resto del paquete.
-   - Imprime información sobre el paquete recibido (tipo, flags, longitud y bytes en hexadecimal).
-   - Cierra la conexión cuando el cliente se desconecta o hay un error.
+## Cómo ejecutarlo
 
-5. **Función `main()`**:
-   - Inicia un servidor asíncrono que escucha en todas las interfaces de red (`0.0.0.0`) en el puerto estándar de MQTT (1883).
-   - Llama a `manejar_cliente` para cada nueva conexión.
-   - Mantiene el servidor corriendo indefinidamente.
+Desde la raíz del repositorio:
 
-### Limitaciones:
-- No implementa la lógica completa de MQTT (no maneja suscripciones, publicaciones, QoS, etc.).
-- Solo lee y registra paquetes; no responde a los clientes.
-- No gestiona el estado de las conexiones ni las sesiones.
-- Es útil para inspeccionar tráfico MQTT o como base para una implementación más completa.
+```powershell
+python -m broker                          # 0.0.0.0:1883, logs INFO
+python -m broker --log DEBUG              # detalle de cada paquete
+python -m broker --log WARNING            # solo anomalías (usar al medir)
+python -m broker --host 127.0.0.1 --port 1884
+python -m broker --help
+```
 
-## Cómo Ejecutar el Código
+Se detiene con `Ctrl+C`. Si el puerto está ocupado (por ejemplo, por el servicio
+de Mosquitto), el broker lo indica y termina con código 1.
 
-### Requisitos Previos:
-- Python 3.7 o superior instalado en el sistema.
-- No se requieren bibliotecas externas adicionales, ya que utiliza solo `asyncio` que viene incluido con Python.
+Prueba rápida con los clientes de Mosquitto:
 
-### Pasos para Ejecutar:
+```powershell
+mosquitto_sub -h <IP> -t prueba -i sub1 -V mqttv311 -d
+mosquitto_pub -h <IP> -t prueba -i pub1 -m hola -V mqttv311 -d
+```
 
-1. **Navegar al Directorio del Proyecto**:
-   - Abre una terminal o línea de comandos.
-   - Navega al directorio donde se encuentra el archivo `broker.py`:
-     ```
-     cd c:\Users\Kimberly Figueroa\Documents\SEMILLERO\Broker\Broker
-     ```
+## Arquitectura
 
-2. **Ejecutar el Broker**:
-   - Ejecuta el script con Python:
-     ```
-     python broker.py
-     ```
-   - O si tienes Python 3 específicamente:
-     ```
-     python3 broker.py
-     ```
+```
+broker/
+├── __main__.py        Punto de entrada: argumentos y logs        (python -m broker)
+├── servidor.py        Broker: crea las piezas compartidas y una sesión por conexión
+├── sesion.py          SesionCliente: vida completa de una conexión y Keep Alive
+├── protocolo.py       Codec MQTT: leer, validar y construir paquetes (único que sabe de bytes)
+├── clientes.py        RegistroClientes: Client ID → sesión
+├── suscripciones.py   Suscripciones: tópico ↔ clientes
+├── enrutador.py       Enrutador: entrega de PUBLISH
+└── motivos.py         Catálogo de motivos de desconexión
+```
 
-3. **Verificar que el Broker Está Ejecutándose**:
-   - Deberías ver un mensaje en la consola indicando que el broker se inició:
-     ```
-     [*] Broker iniciado en ('0.0.0.0', 1883)
-     [*] Esperando conexiones...
-     ```
+| Módulo | No hace |
+|---|---|
+| `protocolo` | No guarda estado, no escribe en la red, no registra logs |
+| `clientes`, `suscripciones` | No cierran conexiones ni envían nada |
+| `enrutador` | No lee ni valida paquetes; pide a cada sesión que envíe |
 
-4. **Conectar un Cliente MQTT**:
-   - Usa un cliente MQTT como `mosquitto_pub` o `mosquitto_sub` (de Mosquitto), o cualquier biblioteca MQTT en Python (como `paho-mqtt`).
-   - Ejemplo con `mosquitto_pub` para publicar un mensaje:
-     ```
-     mosquitto_pub -h localhost -t "test/topic" -m "Hola Mundo"
-     ```
-   - El broker debería mostrar información sobre los paquetes recibidos en la consola.
+Las violaciones del protocolo se señalan con la excepción `ErrorProtocolo`, que la
+sesión atrapa en un solo lugar para cerrar la conexión y registrar el motivo.
 
-5. **Detener el Broker**:
-   - Presiona `Ctrl + C` en la terminal para detener el servidor.
+## Pruebas
 
-### Notas:
-- Asegúrate de que el puerto 1883 no esté siendo usado por otro servicio (como un broker MQTT real).
-- Este broker es para fines educativos; para producción, usa un broker MQTT completo como Mosquitto o HiveMQ.
+```powershell
+python pruebas\correr_todo.py
+```
+
+Corre las pruebas unitarias y de integración (`pruebas/test_*.py`). Además, los
+scripts de `pruebas/` aceptan la IP del broker como argumento, para probarlo en la red:
+
+| Script | Qué comprueba |
+|---|---|
+| `connect_invalidos.py <IP>` | CONNECT inválidos (nombre, nivel, bit reservado, truncado, repetido) |
+| `paquetes_invalidos.py <IP>` | Flags, tipos y paquetes SUBSCRIBE/PUBLISH inválidos o fuera de alcance |
+| `publish_sin_connect.py <IP>` | PUBLISH sin CONNECT previo |
+| `cliente_id_duplicado.py <IP>` | Suplantación de Client ID (usar junto a `mosquitto_sub -i cliente1`) |
+| `medir_logs.py <IP>` | Costo de los logs en el reenvío de mensajes |
+
+## Versiones
+
+| Etiqueta | Descripción |
+|---|---|
+| `v0.1-monolito` | Un solo archivo (`broker/broker.py`), hallazgos H1–H13 corregidos |
+| `v0.2-clases` | Misma funcionalidad, organizada en clases y módulos |
